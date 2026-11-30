@@ -117,7 +117,8 @@ CHECKOUT_FORM_SEL = (
 
 KANTAN_PAY_SEL = (
     "a[href*='buyer/payment/input']:has-text('Yahoo!かんたん決済で支払う'), "
-    "a.gv-Button--primary[href*='buyer/payment/input'], "
+    "a[href*='buyer/payment/input'][class*='gv-Button--primary'], "
+    "a[href*='buyer/payment/input'], "
     "a:has-text('Yahoo!かんたん決済で支払う'), "
     "button:has-text('Yahoo!かんたん決済で支払う')"
 )
@@ -974,17 +975,11 @@ class YahooPurchaseMixin:
         total = _parse_yen(pay.get("totalPrice"))
         oid = str(top.get("orderId") or "")
         status, step, notices = self._personal_trade_progress(data)
-        hist = " ".join(
-            str(item.get("action") or "")
-            for item in (trade.get("tradeHistory") or [])
-            if isinstance(item, dict)
-        )
         ready = bool(
             pay_show
             or pay_url
             or status in FREIGHT_READY_STATUS
             or any(n in FREIGHT_READY_NOTICES for n in notices)
-            or FREIGHT_READY_HISTORY in hist
         )
         if not ready:
             return empty
@@ -1015,30 +1010,25 @@ class YahooPurchaseMixin:
             return True
         return any(h in blob for h in ALREADY_PURCHASED_HINTS)
 
-    async def _personal_nav_looks_settled(self, page):
-        """連絡 Tab 上看不见購入手続き，但已有情報 Tab，且不是待填取引情報/同捆。"""
+    async def _page_still_needs_yahoo_pay(self, page):
+        """还要买家点かんたん決済，不能当已付款。"""
         if page is None:
             return False
-        url = page.url or ""
-        if "contact.auctions.yahoo.co.jp" not in url:
-            return False
-        if await self._visible_action(page, PERSONAL_PROCEDURE_SEL):
-            return False
-        if await self._personal_bundle_choice_visible(page):
-            return False
+        if await self._kantan_pay_button_ready(page):
+            return True
+        try:
+            next_data = await self._read_next_data(page)
+            parsed = self._seller_freight_from_next_data(next_data)
+            if parsed.get("pay_url") or parsed.get("ready"):
+                return True
+        except Exception:
+            pass
         try:
             body = await page.locator("main, body").first.inner_text()
         except Exception:
             body = ""
-        if "取引情報を入力してください" in (body or ""):
-            return False
-        info_tab = page.locator("button:has-text('情報'), [role='tab']:has-text('情報')")
-        try:
-            if await info_tab.count() and await info_tab.first.is_visible():
-                return True
-        except Exception:
-            pass
-        return False
+        text = body or ""
+        return "代金をお支払いください" in text or "Yahoo!かんたん決済で支払う" in text
 
     async def _page_shows_already_purchased(self, page):
         """店铺已付款，或个人 /trade/top 已支付等发货（商品の発送連絡をお待ちください）。"""
@@ -1050,6 +1040,8 @@ class YahooPurchaseMixin:
             or ("buy.auctions.yahoo.co.jp" in url and "/order/" in url)
             or "contact.auctions.yahoo.co.jp" in url
         ):
+            return False
+        if await self._page_still_needs_yahoo_pay(page):
             return False
         try:
             next_data = await self._read_next_data(page)
@@ -1239,32 +1231,47 @@ class YahooPurchaseMixin:
             return False
         return True
 
-    async def _kantan_pay_button_ready(self, page):
-        """取引ナビ上可点的「Yahoo!かんたん決済で支払う」（未禁用）。"""
+    async def _visible_kantan_pay(self, page):
+        """取引ナビ上可点的「Yahoo!かんたん決済で支払う」（未禁用）。情報 Tab 上可能看不见。"""
         if page is None:
-            return False
+            return None
         loc = page.locator(KANTAN_PAY_SEL)
         try:
-            if await loc.count() == 0:
-                return False
-            btn = loc.first
-            if not await btn.is_visible():
-                return False
-            cls = ((await btn.get_attribute("class")) or "").lower()
-            disabled_attr = await btn.get_attribute("disabled")
-            aria = ((await btn.get_attribute("aria-disabled")) or "").lower()
-            if "disabled" in cls or disabled_attr is not None or aria in ("true", "1"):
-                return False
-            return True
+            n = await loc.count()
         except Exception:
-            return False
+            return None
+        for i in range(min(n, 8)):
+            btn = loc.nth(i)
+            try:
+                if not await btn.is_visible():
+                    continue
+                href = ((await btn.get_attribute("href")) or "").lower()
+                text = " ".join(((await btn.inner_text()) or "").split())
+                cls = ((await btn.get_attribute("class")) or "").lower()
+                disabled_attr = await btn.get_attribute("disabled")
+                aria = ((await btn.get_attribute("aria-disabled")) or "").lower()
+                if "disabled" in cls or disabled_attr is not None or aria in ("true", "1"):
+                    continue
+                if (
+                    "buyer/payment/input" in href
+                    or "かんたん決済" in text
+                    or "Yahoo!かんたん決済で支払う" in text
+                ):
+                    return btn
+            except Exception:
+                continue
+        return None
+
+    async def _kantan_pay_button_ready(self, page):
+        return await self._visible_kantan_pay(page) is not None
 
     async def _click_kantan_pay_if_ready(self, ctx):
         page = ctx.yahoo_page
-        if not await self._kantan_pay_button_ready(page):
+        btn = await self._visible_kantan_pay(page)
+        if btn is None:
             return False
         await self.log("发现可点的「Yahoo!かんたん決済で支払う」，进入支付。")
-        await self._follow_click(ctx, page.locator(KANTAN_PAY_SEL).first)
+        await self._follow_click(ctx, btn)
         page = ctx.yahoo_page
         if page is not None and not self._checkout_like_url(page.url or ""):
             await self._wait_for_checkout_page(page, 20000)
@@ -1791,6 +1798,42 @@ class YahooPurchaseMixin:
             return {"status": "WAIT_SHIPPING_CONTACT", "shipping": 0, "total": 0}
         return None
 
+    async def _resolve_personal_nav_without_procedure(self, ctx):
+        """看不见「購入手続きをする」：按证据分流，禁止用情報 Tab 兜底当已付款。"""
+        page = ctx.yahoo_page
+        if await self._page_has_trade_cancelled(page):
+            return await self._skip_trade_cancelled(ctx)
+        if await self._page_has_no_purchase_data(page):
+            return await self._skip_no_purchase_data(ctx)
+        done = await self._finish_if_already_done(ctx)
+        if done:
+            return done
+        entered = await self._maybe_enter_seller_freight_payment(ctx)
+        if entered:
+            return None
+        if await self._wait_shipping_still_pending(page):
+            return await self._finish_wait_shipping_submitted(ctx)
+        wait_freight = bool(
+            getattr(ctx, "from_wait_freight", False)
+            or (ctx.order_info or {}).get("from_wait_freight")
+            or (ctx.order or {}).get("from_wait_freight")
+        )
+        if wait_freight:
+            await self.log(
+                "待运费复查：没有購入手続き，也不能证实已付款或可支付，按等卖家报运费处理。"
+            )
+            return await self._finish_wait_shipping_submitted(ctx)
+        await self.log(
+            "个人取引ナビ没有「購入手続きをする」，且没有已付款/待付款证据。"
+            "不回填已购买。URL=" + ((page.url if page else "") or ""),
+            "WARNING",
+        )
+        await self.report_missing_yahoo_ui(
+            page, "personal_purchase_procedure", ctx,
+            extra="已判定个人取引ナビ，页上没有「購入手続きをする」，也不能当已付款。",
+        )
+        return None
+
     async def _open_personal_procedure(self, ctx):
         page = ctx.yahoo_page
         await self._wait_personal_nav_ready(page)
@@ -1842,65 +1885,7 @@ class YahooPurchaseMixin:
             if await self.wait_visible(btn, timeout_ms=WAIT_CLICK_MS):
                 link = await self._visible_action(page, PERSONAL_PROCEDURE_SEL)
         if link is None:
-            done = await self._finish_if_already_done(ctx)
-            if done:
-                return done
-            if await self._page_has_trade_cancelled(page):
-                return await self._skip_trade_cancelled(ctx)
-            if await self._page_has_no_purchase_data(page):
-                return await self._skip_no_purchase_data(ctx)
-            wait_freight = bool(
-                getattr(ctx, "from_wait_freight", False)
-                or (ctx.order_info or {}).get("from_wait_freight")
-                or (ctx.order or {}).get("from_wait_freight")
-            )
-            if wait_freight:
-                entered = await self._maybe_enter_seller_freight_payment(ctx)
-                if entered:
-                    return None
-                qbt_text = (
-                    (ctx.order_info or {}).get("qbt_page_text")
-                    or (ctx.order or {}).get("qbt_page_text")
-                    or ""
-                )
-                fee_m = re.search(r"日本国内运费[：:]\s*([\d.]+)", qbt_text)
-                qbt_fee = 0
-                if fee_m:
-                    try:
-                        qbt_fee = int(float(fee_m.group(1)))
-                    except Exception:
-                        qbt_fee = 0
-                if qbt_fee > 0:
-                    if not getattr(ctx, "shipping_known", False):
-                        ctx.shipping_cost = qbt_fee
-                        ctx.shipping_known = True
-                    await self.log(
-                        f"待运费复查：取引ナビ没有購入手続き，QBT 已有运费 {qbt_fee}円，按已付款回填。"
-                    )
-                    return await self._finish_already_purchased(ctx)
-                await self.log(
-                    "待运费复查：个人取引ナビ没有「購入手続きをする」，"
-                    "不再改地址，按已提交交易处理。"
-                )
-                return await self._finish_wait_shipping_submitted(ctx)
-            if await self._personal_nav_looks_settled(page):
-                await self.log(
-                    "个人取引ナビ没有「購入手続きをする」，但情報 Tab 已在、也不是待填取引情報。"
-                    "按已处理交易读取运费，不报改版。"
-                )
-                done = await self._finish_if_already_done(ctx)
-                if done:
-                    return done
-                return await self._finish_already_purchased(ctx)
-            await self.log(
-                f"个人取引ナビ没有「購入手続きをする」。URL={page.url}",
-                "WARNING",
-            )
-            await self.report_missing_yahoo_ui(
-                page, "personal_purchase_procedure", ctx,
-                extra="已判定个人取引ナビ，页上没有「購入手続きをする」。",
-            )
-            return None
+            return await self._resolve_personal_nav_without_procedure(ctx)
         href, text = "", ""
         try:
             href = (await link.get_attribute("href")) or ""

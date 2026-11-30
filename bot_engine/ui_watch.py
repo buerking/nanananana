@@ -520,12 +520,12 @@ class YahooUiWatchMixin:
             except Exception:
                 pass
         if checkpoint_id == "personal_purchase_procedure" and hasattr(
-            self, "_personal_nav_looks_settled"
+            self, "_page_still_needs_yahoo_pay"
         ):
             try:
-                if await self._personal_nav_looks_settled(page):
+                if await self._page_still_needs_yahoo_pay(page):
                     await self.log(
-                        "个人取引ナビ已是情報/連絡态且无購入手続き，不报改版。",
+                        "当前还要点かんたん決済付款，不报缺「購入手続きをする」。",
                         "WARNING",
                     )
                     return None
