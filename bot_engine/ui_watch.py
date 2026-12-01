@@ -79,8 +79,8 @@ YAHOO_CHECKPOINTS = {
     },
     "personal_purchase_procedure": {
         "page_name": "个人取引ナビ /top 或 /trade/top",
-        "path": "已结束拍品页 #closedNotice「取引ナビ」→ https://contact.auctions.yahoo.co.jp/top?aid={商品ID}（旧版 /trade/top）→ 点「購入手続きをする」→ buyer/payment/input。若出现「まとめて取引をはじめる」/「単品で取引する」，跳过转人工，两按钮都不点。若 /trade/top 已是「商品の発送連絡をお待ちください」/ stepper お支払い完成・発送連絡待ち / Next progressStatus=buyerPayDoneYahoo，视为已付款，只读运费回填，不报缺「購入手続きをする」。若红字「落札者削除されたため、取引はできません」或弹窗「取引が中止されました」，按卖家取消中标飞书跳过，不报改版",
-        "looking_for": "个人卖家「購入手続きをする」（或旧版リンク buyer/payment/input）",
+        "path": "已结束拍品页 #closedNotice「取引ナビ」→ https://contact.auctions.yahoo.co.jp/top?aid={商品ID}（旧版 /trade/top）→ 点「購入手続きをする」或卖家报运费后的「Yahoo!かんたん決済で支払う」→ 改地址 → 提交支付。只有改地址+支付后才能 QBT 点确定。看起来已付款但本轮没点支付：飞书，不回填。若出现「まとめて取引をはじめる」/「単品で取引する」，跳过转人工。若红字「落札者削除されたため、取引はできません」或弹窗「取引が中止されました」，按卖家取消中标飞书跳过",
+        "looking_for": "个人卖家「購入手続きをする」或「Yahoo!かんたん決済で支払う」",
         "selectors": [
             "a[href*='buyer/payment/input']",
             "a:has-text('購入手続きをする')",
@@ -91,8 +91,8 @@ YAHOO_CHECKPOINTS = {
     },
     "store_won_trade_nav": {
         "page_name": "店铺落札后取引ナビ /order/status",
-        "path": "已结束店铺拍品（没有「購入手続きへ」）→ buy.auctions.yahoo.co.jp/order/status?auctionId= → 点「購入手続きする」→ /order/review。若页上已是「ご購入ありがとうございます」/「支払いが完了しました」/「商品の発送連絡をお待ちください」，视为已购买，只读送料回填 QBT。若出现「まとめて購入手続きする」/「単品で購入手続きする」，跳过转人工，两按钮都不点。不要打开 contact.auctions /trade/top",
-        "looking_for": "店铺取引ナビ「購入手続きする」；已购买则读送料；同捆二选一则跳过",
+        "path": "已结束店铺拍品（没有「購入手続きへ」）→ buy.auctions.yahoo.co.jp/order/status?auctionId= → 点「購入手続きする」→ /order/review → 改地址 → 提交支付。只有改地址+支付后才能 QBT 点确定。看起来已付款但本轮没点支付：飞书，不回填。若出现「まとめて購入手続きする」/「単品で購入手続きする」，跳过转人工。不要打开 contact.auctions /trade/top",
+        "looking_for": "店铺取引ナビ「購入手続きする」",
         "selectors": [
             "a[href*='/order/review']",
             "#pap a:has-text('購入手続きする')",
@@ -246,7 +246,7 @@ YAHOO_CHECKPOINTS = {
     },
     "pay_confirm_button": {
         "page_name": "最终确认",
-        "path": "结算页填完地址/配送/支付 → 点確認する。店铺 /order/review 点完后若出现 #fconfirm「購入を確定しますか？」，再点「購入を確定する」。旧版 /buyer/edit 点決定する后常回到 /trade/top「代金をお支払いください」，此时点「Yahoo!かんたん決済で支払う」，不要再等確認する。若跳到 login.yahoo.co.jp 且页上有「ログイン/新規取得/携帯電話番号」或「でログイン中です」，先取 .done= 回跳结算，不要当未登录停机。edit.wallet.../wallet_sub_add 同样取 .done= 回跳；其它 wallet 二次验证仍等人登完。不要把登录页当改版。",
+        "path": "结算页填完地址/配送/支付 → 点確認する。店铺 /order/review 点完后若出现 #fconfirm「購入を確定しますか？」，再点「購入を確定する」。取引ナビ「Yahoo!かんたん決済で支払う」只是打开 /buyer/payment/input，随后必须改地址并点右侧红色「確認する」，不要把かんたん当成最终支付、不要空等購入完了。若跳到 login.yahoo.co.jp 且页上有「ログイン/新規取得/携帯電話番号」或「でログイン中です」，先取 .done= 回跳结算，不要当未登录停机。edit.wallet.../wallet_sub_add 同样取 .done= 回跳；其它 wallet 二次验证仍等人登完。不要把登录页当改版。",
         "looking_for": "最终确认/决定按钮，或取引ナビ「Yahoo!かんたん決済で支払う」",
         "selectors": [
             "#mBoxConfBt",
@@ -533,9 +533,12 @@ class YahooUiWatchMixin:
                 pass
         if checkpoint_id == "pay_confirm_button" and hasattr(self, "_kantan_pay_button_ready"):
             try:
-                if await self._kantan_pay_button_ready(page):
+                unpaid = False
+                if hasattr(self, "_is_unpaid_checkout_url"):
+                    unpaid = self._is_unpaid_checkout_url(url or "")
+                if not unpaid and await self._kantan_pay_button_ready(page):
                     await self.log(
-                        "当前是かんたん決済支付页，不报确认按钮缺失。",
+                        "当前是取引ナビかんたん決済按钮，先打开支付页再点「確認する」。",
                         "WARNING",
                     )
                     return None

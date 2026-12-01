@@ -35,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from bot_engine import YahooAutoBot
+from bot_engine.suspect_scan import scan_logs, suspects_to_csv
 
 app = FastAPI()
 app.add_middleware(
@@ -358,6 +359,34 @@ async def list_logs():
         return {"logs": files}
     except Exception as e:
         return {"logs": [], "error": str(e)}
+
+
+@app.get("/api/suspect-orders")
+async def suspect_orders(date_from: str = "", date_to: str = "", severity: str = ""):
+    """扫描 logs/，列出可能漏付却被回填成已购买的订单。"""
+    logs_dir = getattr(bot, "LOGS_DIR", "") or os.path.join(BASE_DIR, "logs")
+    if not os.path.isdir(logs_dir):
+        return {
+            "suspects": [],
+            "high": 0,
+            "medium": 0,
+            "scanned_files": 0,
+            "order_seen": 0,
+            "error": f"找不到日志目录: {logs_dir}",
+        }
+    return await asyncio.to_thread(scan_logs, logs_dir, date_from, date_to, severity)
+
+
+@app.get("/api/suspect-orders.csv")
+async def suspect_orders_csv(date_from: str = "", date_to: str = "", severity: str = ""):
+    logs_dir = getattr(bot, "LOGS_DIR", "") or os.path.join(BASE_DIR, "logs")
+    result = await asyncio.to_thread(scan_logs, logs_dir, date_from, date_to, severity)
+    data = suspects_to_csv(result).encode("utf-8-sig")
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="suspect-orders.csv"'},
+    )
 
 
 @app.get("/api/logs/{filename}")

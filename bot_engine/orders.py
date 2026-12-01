@@ -272,6 +272,10 @@ class OrderMixin:
                 await self.log(f"待运费队列: {oid} 卖家尚未回传运费，本轮跳过。")
                 self.touch_wait_shipping(oid)
                 return result, backend_page
+            if status == "SKIPPED_NEED_CHECKOUT":
+                self.remove_wait_shipping(oid)
+                await self.log(f"待运费队列: {oid} 未完成改地址+支付，已飞书，移出队列。")
+                return result, backend_page
             if status in ("PURCHASED", "TEST_SUCCESS"):
                 pinned = await self.ensure_qbt_detail_is_this_order(ctx)
                 if pinned:

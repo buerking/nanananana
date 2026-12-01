@@ -1000,11 +1000,13 @@ class YahooCheckoutMixin:
             current = await self._address2_input_value(yahoo_page)
             if suffix in (current or "") or suffix in after:
                 await self.log(f"地址已修改并验证: {suffix}")
+                ctx.address_done = True
             elif getattr(ctx, "is_wait_for_shipping", False) or "buyer/edit" in (
                 yahoo_page.url or ""
             ):
                 if await self._ensure_checkout_address_suffix(yahoo_page, suffix):
                     await self.log(f"待运费页已补填室号: {suffix}")
+                    ctx.address_done = True
                 else:
                     await self.log(f"待运费页填写后仍没有室号 '{suffix}'。", "ERROR")
                     return {"status": "ADDRESS_FAIL"}

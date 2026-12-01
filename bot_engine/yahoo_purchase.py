@@ -78,6 +78,7 @@ TRADE_KIND_LABEL = {
     "no_purchase_data": "无购买数据",
     "trade_cancelled": "卖家取消中标",
     "already_purchased": "已购买完成",
+    "kantan_pay": "かんたん決済支付按钮",
     "wait_shipping_submitted": "待卖家报运费",
     "wait_shipping_form": "待运费地址页",
     "checkout": "结算页",
@@ -124,8 +125,9 @@ KANTAN_PAY_SEL = (
 )
 
 PAY_BTN_SELECTORS = [
-    "input[value='確認する']",
+    "button.gv-Button--primary:has-text('確認する')",
     "button:has-text('確認する')",
+    "input[value='確認する']",
     "#confirm a:has-text('確認する')",
     "a:has-text('確認し購入を進める')",
     "a:has-text('確認する'):not([href*='paypay']):not([href*='campaign'])",
@@ -605,6 +607,10 @@ class YahooPurchaseMixin:
             )
         )
 
+    def _is_unpaid_checkout_url(self, url):
+        path = yahoo_host_path(url or "")[1]
+        return any(p in path for p in UNPAID_CHECKOUT_PATHS)
+
     def _is_auction_listing_url(self, url):
         u = (url or "").lower()
         if "/jp/auction/" not in u:
@@ -1012,11 +1018,19 @@ class YahooPurchaseMixin:
         return any(h in blob for h in ALREADY_PURCHASED_HINTS)
 
     async def _page_still_needs_yahoo_pay(self, page):
-        """还要买家点かんたん決済，不能当已付款。"""
+        """还要买家点かんたん決済或購入手続き，不能当已付款。"""
         if page is None:
             return False
         if await self._kantan_pay_button_ready(page):
             return True
+        if await self._visible_action(page, PERSONAL_PROCEDURE_SEL):
+            return True
+        try:
+            link, _ = await self._store_procedure_link(page)
+            if link is not None:
+                return True
+        except Exception:
+            pass
         try:
             next_data = await self._read_next_data(page)
             parsed = self._seller_freight_from_next_data(next_data)
@@ -1036,6 +1050,8 @@ class YahooPurchaseMixin:
         if page is None:
             return False
         url = page.url or ""
+        if self._checkout_like_url(url):
+            return False
         if not (
             self._is_store_status_url(url)
             or ("buy.auctions.yahoo.co.jp" in url and "/order/" in url)
@@ -1264,18 +1280,40 @@ class YahooPurchaseMixin:
         return None
 
     async def _kantan_pay_button_ready(self, page):
+        if page is None:
+            return False
+        try:
+            if self._is_unpaid_checkout_url(page.url or ""):
+                return False
+        except Exception:
+            pass
         return await self._visible_kantan_pay(page) is not None
 
     async def _click_kantan_pay_if_ready(self, ctx):
         page = ctx.yahoo_page
+        if page is not None and self._is_unpaid_checkout_url(page.url or ""):
+            return False
         btn = await self._visible_kantan_pay(page)
         if btn is None:
             return False
         await self.log("发现可点的「Yahoo!かんたん決済で支払う」，进入支付。")
-        await self._follow_click(ctx, btn)
+        await self._follow_click(
+            ctx,
+            btn,
+            wait_locator=(
+                "button:has-text('確認する'), a:has-text('確認する'), "
+                "input[value='確認する'], h2:has-text('落札者情報'), "
+                "h2:has-text('お支払い方法'), h2:has-text('お届け先')"
+            ),
+        )
+        await self._adopt_checkout_tab(ctx, timeout=WAIT_CLICK_MS * 2)
         page = ctx.yahoo_page
         if page is not None and not self._checkout_like_url(page.url or ""):
             await self._wait_for_checkout_page(page, 20000)
+        await self.log(
+            "已进入かんたん決済支付页，接下来改地址并点「確認する」，不等購入完了。"
+            f" URL={(ctx.yahoo_page.url if ctx.yahoo_page else '') or ''}"
+        )
         return True
 
     def _purchase_result_payload(self, ctx, status):
@@ -1301,26 +1339,84 @@ class YahooPurchaseMixin:
             "receipt_shot_path": getattr(ctx, "receipt_shot_path", "") or "",
             "is_store": bool(getattr(ctx, "is_store", False)),
             "url": url,
+            "pay_clicked": bool(getattr(ctx, "pay_clicked", False)),
+            "address_done": bool(getattr(ctx, "address_done", False)),
         }
 
+    def _mark_pay_clicked(self, ctx):
+        if ctx is not None:
+            ctx.pay_clicked = True
+
+    async def _alert_checkout_incomplete(self, ctx, reason, detail=""):
+        """没改地址+没点支付：飞书说明，禁止当 PURCHASED 去点 QBT 确定。"""
+        order = (ctx.order_info or ctx.order or {}) if ctx else {}
+        oid = str(order.get("order_id") or getattr(ctx, "order_id", "") or "")
+        pid = str(order.get("product_id") or "")
+        acc = str(order.get("account_key") or "")
+        user = str(order.get("user_name") or "")
+        url = ""
+        try:
+            url = (ctx.yahoo_page.url if ctx and ctx.yahoo_page else "") or ""
+        except Exception:
+            url = ""
+        stage = "待运费复查" if (
+            getattr(ctx, "from_wait_freight", False) or order.get("from_wait_freight")
+        ) else "中标后下单"
+        msg = (
+            f"订单 {oid} / 商品 {pid} / 账号 {acc} / 用户 {user} {stage}"
+            "未完成改地址+提交支付，不能在 QBT 点确定。\n"
+            f"{reason}\n"
+            f"{(detail + chr(10)) if detail else ''}"
+            f"URL={url}\n"
+            "请到雅虎核对：未付款则点「Yahoo!かんたん決済で支払う」或「購入手続きする」，"
+            "改地址后再提交支付；已付款则人工改 QBT。"
+        )
+        await self.log(msg, "WARNING")
+        is_new = True
+        try:
+            is_new = self.add_risk_history_entry(
+                oid, "人工处理: 未改地址未支付，未点 QBT 确定"
+            )
+        except Exception:
+            pass
+        try:
+            await self.trigger_sound("attention")
+        except Exception:
+            pass
+        if is_new:
+            self.notify_feishu(msg, at_all=True)
+        return deny("SKIPPED_NEED_CHECKOUT")
+
     async def _finish_already_purchased(self, ctx):
+        """雅虎页像已付款。本轮没点支付就不能回填 QBT；先抢支付按钮。"""
         page = ctx.yahoo_page
         url = (page.url if page else "") or ""
         if "contact.auctions.yahoo.co.jp" in url:
             ctx.is_personal = True
             ctx.is_store = False
+            await self._open_personal_trade_tab(page)
+            if await self._click_kantan_pay_if_ready(ctx):
+                await self.log(
+                    "页上仍有「Yahoo!かんたん決済で支払う」，继续改地址并支付，不当已付款。"
+                )
+                return None
+            if await self._visible_action(page, PERSONAL_PROCEDURE_SEL):
+                await self.log("页上仍有「購入手続きをする」，继续下单，不当已付款。")
+                return None
         elif self._is_store_status_url(url) or "buy.auctions.yahoo.co.jp" in url:
             ctx.is_store = True
             ctx.is_personal = False
-        ctx.trade_info_submitted = True
-        await self.log(
-            "雅虎已付款（お支払い完成 / 発送連絡待ち）。只读取运费并回填 QBT，不再下单、不改地址。"
+            clicked = await self._click_store_purchase_procedure(ctx)
+            if isinstance(clicked, dict):
+                return clicked
+            if clicked:
+                await self.log("页上仍有「購入手続きする」，继续结算，不当已付款。")
+                return None
+        return await self._alert_checkout_incomplete(
+            ctx,
+            reason="雅虎页显示お支払い完成 / 発送連絡待ち，但本轮没有改地址、没有点支付。",
+            detail="不能把「看起来已付款」当成购买成功。",
         )
-        try:
-            await self._open_order_detail_and_capture_fee(ctx)
-        except Exception as e:
-            await self.log(f"已购订单读取运费失败: {e}", "WARNING")
-        return self._purchase_result_payload(ctx, "PURCHASED")
 
     async def _finish_wait_shipping_submitted(self, ctx):
         ctx.is_wait_for_shipping = True
@@ -1333,28 +1429,20 @@ class YahooPurchaseMixin:
         page = ctx.yahoo_page
         if page is None:
             return None
-        if await self._page_shows_already_purchased(page):
-            return await self._finish_already_purchased(ctx)
+        url = page.url or ""
+        if self._checkout_like_url(url):
+            return None
+        if "contact.auctions.yahoo.co.jp" in url:
+            await self._open_personal_trade_tab(page)
+        if await self._kantan_pay_button_ready(page):
+            return None
         freight = await self._seller_freight_pay_info(page)
         if freight.get("ready"):
             return None
         if await self._wait_shipping_still_pending(page):
             return await self._finish_wait_shipping_submitted(ctx)
-        url = page.url or ""
-        if "contact.auctions.yahoo.co.jp" in url and "/trade/top" in url:
-            if not getattr(ctx, "_tried_info_tab_for_done", False):
-                ctx._tried_info_tab_for_done = True
-                if await self._kantan_pay_button_ready(page):
-                    return None
-                await self._open_personal_info_tab(page)
-                if await self._page_shows_already_purchased(page):
-                    return await self._finish_already_purchased(ctx)
-                freight = await self._seller_freight_pay_info(page)
-                if freight.get("ready"):
-                    await self._open_personal_trade_tab(page)
-                    return None
-                if await self._wait_shipping_still_pending(page):
-                    return await self._finish_wait_shipping_submitted(ctx)
+        if await self._page_shows_already_purchased(page):
+            return await self._finish_already_purchased(ctx)
         return None
 
     async def _store_status_page_outcome(self, page):
@@ -1362,14 +1450,20 @@ class YahooPurchaseMixin:
             return "trade_cancelled"
         if await self._page_has_no_purchase_data(page):
             return "no_purchase_data"
-        if await self._page_shows_already_purchased(page):
-            return "already_purchased"
         if await self._page_has_yahoo_id_mismatch(page):
             return "id_mismatch"
         if await self._store_bundle_choice_visible(page):
             return "bundle"
+        try:
+            link, _ = await self._store_procedure_link(page)
+            if link is not None:
+                return "ready"
+        except Exception:
+            pass
         if await self.has_visible(page.locator(STORE_STATUS_READY_SEL)):
             return "ready"
+        if await self._page_shows_already_purchased(page):
+            return "already_purchased"
         return ""
 
     async def _wait_store_status_outcome(self, page, timeout_ms=WAIT_HANG_MS):
@@ -1381,6 +1475,19 @@ class YahooPurchaseMixin:
                 return True
             if await self._page_has_no_purchase_data(page):
                 found["v"] = "no_purchase_data"
+                return True
+            if await self._store_bundle_choice_visible(page):
+                found["v"] = "bundle"
+                return True
+            try:
+                link, _ = await self._store_procedure_link(page)
+                if link is not None:
+                    found["v"] = "ready"
+                    return True
+            except Exception:
+                pass
+            if await self.has_visible(page.locator(STORE_STATUS_READY_SEL)):
+                found["v"] = "ready"
                 return True
             if await self._page_shows_already_purchased(page):
                 found["v"] = "already_purchased"
@@ -1740,6 +1847,10 @@ class YahooPurchaseMixin:
             return "trade_cancelled"
         if await self._page_has_no_purchase_data(page):
             return "no_purchase_data"
+        if self._is_unpaid_checkout_url(url):
+            return "checkout"
+        if await self._kantan_pay_button_ready(page):
+            return "kantan_pay"
         if await self._page_shows_already_purchased(page):
             return "already_purchased"
         if await self._wait_shipping_still_pending(page):
@@ -1768,20 +1879,30 @@ class YahooPurchaseMixin:
 
     async def _after_purchase_entry(self, ctx):
         yahoo_page = ctx.yahoo_page
+        if yahoo_page is not None and self._is_unpaid_checkout_url(yahoo_page.url or ""):
+            return None
         if await self._page_is_wait_shipping_address_form(yahoo_page):
             return await self._mark_wait_shipping_form(
                 ctx, "购买手续页是待运费地址页：先提交取引情報，卖家再报运费。"
             )
         if await self._kantan_pay_button_ready(yahoo_page):
-            await self._click_kantan_pay_if_ready(ctx)
-            yahoo_page = ctx.yahoo_page
-        else:
-            entered = await self._maybe_enter_seller_freight_payment(ctx)
-            if entered:
+            if await self._click_kantan_pay_if_ready(ctx):
                 return None
-            kantan_btn = yahoo_page.locator(KANTAN_PAY_SEL)
-            if await self.has_visible(kantan_btn):
-                return await self._finish_wait_shipping_submitted(ctx)
+            return await self._alert_checkout_incomplete(
+                ctx,
+                reason="页上有「Yahoo!かんたん決済で支払う」，但点击后没有进入支付页。",
+            )
+        entered = await self._maybe_enter_seller_freight_payment(ctx)
+        if entered:
+            return None
+        kantan_btn = yahoo_page.locator(KANTAN_PAY_SEL)
+        if await self.has_visible(kantan_btn):
+            if await self._click_kantan_pay_if_ready(ctx):
+                return None
+            return await self._alert_checkout_incomplete(
+                ctx,
+                reason="页上有「Yahoo!かんたん決済で支払う」，但点击后没有进入支付页。",
+            )
         try:
             body_text = await yahoo_page.locator("body").inner_text()
         except Exception:
@@ -1814,6 +1935,13 @@ class YahooPurchaseMixin:
             return None
         if await self._wait_shipping_still_pending(page):
             return await self._finish_wait_shipping_submitted(ctx)
+        freight = await self._seller_freight_pay_info(page)
+        if freight.get("ready"):
+            return await self._alert_checkout_incomplete(
+                ctx,
+                reason="卖家已报运费，但没有可点的「Yahoo!かんたん決済で支払う」。",
+                detail="二次付费必须点这个按钮，再改地址、提交支付，才能在 QBT 点确定。",
+            )
         wait_freight = bool(
             getattr(ctx, "from_wait_freight", False)
             or (ctx.order_info or {}).get("from_wait_freight")
@@ -1945,6 +2073,17 @@ class YahooPurchaseMixin:
 
         if kind == "trade_cancelled":
             return await self._skip_trade_cancelled(ctx)
+
+        if kind == "kantan_pay":
+            entered = await self._maybe_enter_seller_freight_payment(ctx)
+            if entered:
+                return None
+            if await self._click_kantan_pay_if_ready(ctx):
+                return None
+            return await self._alert_checkout_incomplete(
+                ctx,
+                reason="页上有「Yahoo!かんたん決済で支払う」，但点击后没有进入支付页。",
+            )
 
         if kind == "already_purchased":
             return await self._finish_already_purchased(ctx)
@@ -2396,6 +2535,7 @@ class YahooPurchaseMixin:
             if not await self.click_visible(buy, force=True):
                 await self.log("店铺二次确认按钮可见但点击失败。", "WARNING")
                 return False
+            self._mark_pay_clicked(ctx)
             await self._watch_3ds_after_confirm(yahoo_page, ctx)
             return True
         except Exception as e:
@@ -2425,6 +2565,7 @@ class YahooPurchaseMixin:
         if not await self.click_visible(agree):
             await self.log("个人确认按钮可见但点击失败。", "WARNING")
             return False
+        self._mark_pay_clicked(ctx)
         await self._watch_3ds_after_confirm(yahoo_page, ctx)
         return True
 
@@ -2526,6 +2667,17 @@ class YahooPurchaseMixin:
         )
         if wait_shipping:
             timeout_ms = min(int(timeout_ms or WAIT_HANG_MS), WAIT_CLICK_MS * 2)
+        pay_clicked = bool(ctx and getattr(ctx, "pay_clicked", False))
+        try:
+            cur = (page.url if page else "") or ""
+        except Exception:
+            cur = ""
+        if self._is_unpaid_checkout_url(cur) and not pay_clicked:
+            await self.log(
+                f"当前还是未付款结算页，不能空等購入完了: {cur}",
+                "WARNING",
+            )
+            return False
 
         async def arrived():
             nonlocal notified_3ds, saw_3ds
@@ -2548,6 +2700,8 @@ class YahooPurchaseMixin:
                 return True
             url = page.url or ""
             if self._is_yahoo_login_or_reauth_url(url):
+                return False
+            if self._is_unpaid_checkout_url(url):
                 return False
             if self._is_purchase_complete_url(url):
                 return True
@@ -3087,6 +3241,8 @@ class YahooPurchaseMixin:
         url = page.url or ""
         if self._is_yahoo_login_or_reauth_url(url):
             return False
+        if self._is_unpaid_checkout_url(url):
+            return False
         if self._is_purchase_complete_url(url):
             return True
         _host, path = yahoo_host_path(url)
@@ -3290,13 +3446,22 @@ class YahooPurchaseMixin:
                 return None
             if await self._click_kantan_pay_if_ready(ctx):
                 yahoo_page = ctx.yahoo_page
-                if not test_mode:
-                    await self._wait_purchase_complete(yahoo_page, ctx=ctx)
-                    skipped = await self.gate_need_3ds_timeout(ctx)
-                    if skipped:
-                        return skipped
-                    self._remember_yahoo_trade_ids(ctx)
-                return None
+                await self.log("已进入かんたん決済支付页，继续找「確認する」。")
+        if self._is_unpaid_checkout_url(yahoo_page.url or ""):
+            await self.log("当前是かんたん決済支付页，先核对应地址，再点红色「確認する」，不等購入完了。")
+            if hasattr(self, "step_address"):
+                addr = await self.step_address(ctx)
+                if addr:
+                    return addr
+                yahoo_page = ctx.yahoo_page
+            confirm_loc = yahoo_page.locator(
+                "button:has-text('確認する'), input[value='確認する'], "
+                "a:has-text('確認する'):not([href*='paypay']):not([href*='campaign'])"
+            )
+            try:
+                await confirm_loc.first.wait_for(state="visible", timeout=WAIT_CLICK_MS * 3)
+            except Exception:
+                await self.log("支付页尚未出现「確認する」，继续按选择器查找。", "WARNING")
         for sel in PAY_BTN_SELECTORS:
             btn = yahoo_page.locator(sel).first
             try:
@@ -3316,6 +3481,7 @@ class YahooPurchaseMixin:
                     clicked_pay = await self.click_visible(btn)
                     if not clicked_pay:
                         continue
+                    self._mark_pay_clicked(ctx)
                     try:
                         skipped = await self.gate_need_cvv(ctx)
                         if skipped:
@@ -3345,13 +3511,29 @@ class YahooPurchaseMixin:
         else:
             if await self._click_kantan_pay_if_ready(ctx):
                 yahoo_page = ctx.yahoo_page
-                if not test_mode:
-                    await self._wait_purchase_complete(yahoo_page, ctx=ctx)
-                    skipped = await self.gate_need_3ds_timeout(ctx)
-                    if skipped:
-                        return skipped
-                    self._remember_yahoo_trade_ids(ctx)
-                return None
+                await self.log("已进入かんたん決済支付页，重新找「確認する」。")
+                for sel in PAY_BTN_SELECTORS:
+                    btn = yahoo_page.locator(sel).first
+                    try:
+                        if await btn.count() and await btn.is_visible():
+                            await self.log(f"发现支付按钮 ({sel})")
+                            blocked = await self._require_suffix_before_pay(ctx, "确认购买前")
+                            if blocked:
+                                return blocked
+                            yahoo_page = ctx.yahoo_page
+                            if test_mode:
+                                await self.log("[TestMode] 模拟点击 (不提交)...")
+                                break
+                            await self.log("正在点击 (REAL BUY)...")
+                            if not await self.click_visible(btn):
+                                continue
+                            self._mark_pay_clicked(ctx)
+                            if not test_mode:
+                                await self._wait_purchase_complete(yahoo_page, ctx=ctx)
+                            self._remember_yahoo_trade_ids(ctx)
+                            return None
+                    except Exception:
+                        continue
             if self._is_yahoo_login_or_reauth_url(yahoo_page.url):
                 await self.log("当前是登录页，不按改版报确认按钮缺失。", "WARNING")
             elif not (await classic_confirm.count() and await classic_confirm.first.is_visible()):
@@ -3363,6 +3545,8 @@ class YahooPurchaseMixin:
 
     def _page_shows_purchase_success(self, url, title="", body=""):
         if self._is_yahoo_login_or_reauth_url(url):
+            return False
+        if self._is_unpaid_checkout_url(url):
             return False
         if self._is_purchase_complete_url(url):
             return True
@@ -3417,9 +3601,23 @@ class YahooPurchaseMixin:
             skipped = await self.gate_need_3ds_timeout(ctx)
             if skipped:
                 return skipped
+        elif self._is_unpaid_checkout_url(yahoo_page.url or ""):
+            await self.log("收尾时仍在支付/结算页，点「確認する」，不等購入完了。")
+            pay_result = await self.step_click_pay(ctx)
+            if pay_result:
+                return pay_result
+            yahoo_page = ctx.yahoo_page
+            if not getattr(ctx, "pay_clicked", False):
+                return await self._alert_checkout_incomplete(
+                    ctx,
+                    reason="已打开かんたん決済支付页，但没有点「確認する」。",
+                    detail="右侧红色「確認する」才是提交支付。",
+                )
+            await self._wait_purchase_complete(yahoo_page, ctx=ctx)
+            skipped = await self.gate_need_3ds_timeout(ctx)
+            if skipped:
+                return skipped
         elif not ctx.test_mode:
-            if await self._click_kantan_pay_if_ready(ctx):
-                yahoo_page = ctx.yahoo_page
             wait_ms = WAIT_CLICK_MS * 2 if (
                 ctx.is_wait_for_shipping and getattr(ctx, "trade_info_submitted", False)
             ) else WAIT_HANG_MS
@@ -3479,6 +3677,12 @@ class YahooPurchaseMixin:
             "is_cod": ctx.early_cod,
             "shipping_warning": ctx.early_cod,
             "receipt_shot_path": getattr(ctx, "receipt_shot_path", "") or "",
+            "pay_clicked": bool(getattr(ctx, "pay_clicked", False)),
+            "address_done": bool(getattr(ctx, "address_done", False)),
+            "order_id": (ctx.order_info or {}).get("order_id") or ctx.order_id,
+            "product_id": (ctx.order_info or {}).get("product_id") or "",
+            "account_key": (ctx.order_info or {}).get("account_key") or "",
+            "url": url,
         }
         if ctx.is_wait_for_shipping:
             if ctx.test_mode:
@@ -3515,6 +3719,18 @@ class YahooPurchaseMixin:
             return {"status": "ADDRESS_FAIL", **payload}
 
         if not is_success and not ctx.test_mode:
+            if self._is_unpaid_checkout_url(url):
+                if not getattr(ctx, "pay_clicked", False):
+                    return await self._alert_checkout_incomplete(
+                        ctx,
+                        reason="仍停在かんたん決済支付页，没有点红色「確認する」。",
+                        detail="「Yahoo!かんたん決済で支払う」只打开支付页，提交购买是右侧「確認する」。不要空等購入完了。",
+                    )
+                return await self._alert_checkout_incomplete(
+                    ctx,
+                    reason="已点「確認する」但仍停在支付页，没有进入購入完了。",
+                    detail="请人工看当前页：校验失败、3DS 或支付方式问题。",
+                )
             await self.log(
                 "购买未确认：未检测到「購入が完了しました」成功页面。可能未完成支付，需人工确认。",
                 "WARNING",
@@ -3525,6 +3741,12 @@ class YahooPurchaseMixin:
                 extra="正式模式已点确认，但 URL/标题/正文都没有 thank-you、購入完了。",
             )
             return {"status": "PURCHASE_UNCONFIRMED", **payload}
+
+        if not ctx.test_mode and not getattr(ctx, "pay_clicked", False):
+            return await self._alert_checkout_incomplete(
+                ctx,
+                reason="雅虎页出现購入完了/已付款文案，但本轮没有点支付按钮。",
+            )
 
         status = "TEST_SUCCESS" if ctx.test_mode else "PURCHASED"
         return {"status": status, **payload}

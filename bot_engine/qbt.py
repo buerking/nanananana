@@ -761,6 +761,30 @@ class QbtMixin:
             if status not in ("PURCHASED", "TEST_SUCCESS"):
                 return
 
+            if status == "PURCHASED" and not test_mode and not yahoo_result.get("pay_clicked"):
+                oid = yahoo_result.get("order_id") or ""
+                pid = yahoo_result.get("product_id") or ""
+                acc = yahoo_result.get("account_key") or ""
+                url = yahoo_result.get("url") or ""
+                await self.log(
+                    f"订单 {oid} 本轮未点支付，禁止 QBT 点确定。",
+                    "ERROR",
+                )
+                is_new = True
+                if oid and hasattr(self, "add_risk_history_entry"):
+                    is_new = self.add_risk_history_entry(
+                        oid, "人工处理: 未改地址未支付，未点 QBT 确定"
+                    )
+                if is_new:
+                    self.notify_feishu(
+                        f"订单 {oid} / 商品 {pid} / 账号 {acc} "
+                        "本轮没有改地址+提交支付，已阻止 QBT 点确定。\n"
+                        f"URL={url}\n"
+                        "请到雅虎核对后人工处理。",
+                        at_all=True,
+                    )
+                return
+
             shipping = int(yahoo_result.get("shipping") or 0)
             yahoo_total = int(yahoo_result.get("total") or 0)
             calculated_total = int(backend_total or 0) + shipping

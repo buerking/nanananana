@@ -41,6 +41,8 @@ class OrderContext:
     suffix_confirmed_for_pay: bool = False
     receipt_shot_path: str = ""
     from_wait_freight: bool = False
+    address_done: bool = False
+    pay_clicked: bool = False
 
     @property
     def order_id(self):

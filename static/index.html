@@ -368,6 +368,51 @@
             </div>
         </div>
 
+        <!-- 漏付嫌疑订单 -->
+        <div class="panel" style="margin-top: 10px;">
+            <div
+                style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #eee; padding-bottom: 10px; margin-bottom: 10px; flex-wrap: wrap; gap: 5px;">
+                <h3 class="panel-title" style="margin: 0; border: none; padding: 0;">可能漏付的订单</h3>
+                <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap;">
+                    <input type="date" id="suspect-from" style="padding: 2px 6px; font-size: 12px;">
+                    <span style="color:#999;">至</span>
+                    <input type="date" id="suspect-to" style="padding: 2px 6px; font-size: 12px;">
+                    <select id="suspect-severity" style="padding: 2px 6px; font-size: 12px;">
+                        <option value="high">仅高</option>
+                        <option value="">全部</option>
+                        <option value="medium">仅中</option>
+                    </select>
+                    <button onclick="scanSuspectOrders()" class="btn-default" style="padding: 2px 8px; font-size: 12px;"
+                        id="btn-scan-suspects">扫描日志</button>
+                    <button onclick="exportSuspectOrders()" class="btn-default"
+                        style="padding: 2px 8px; font-size: 12px;">导出 CSV</button>
+                </div>
+            </div>
+            <div id="suspect-summary" style="font-size: 12px; color: #666; margin-bottom: 8px;">
+                同步 logs/ 后扫描：等运费后没点支付却回填成功、或店铺未点購入手続き就当已付款。高=更可疑，中=需对照雅虎。
+            </div>
+            <div style="max-height: 280px; overflow-y: auto;">
+                <table id="suspect-orders-table" style="width: 100%; border-collapse: collapse; font-size: 12px;">
+                    <thead>
+                        <tr>
+                            <th style="width: 42px;">级别</th>
+                            <th style="width: 72px;">订单</th>
+                            <th style="width: 110px;">拍品</th>
+                            <th style="width: 40px;">账号</th>
+                            <th style="width: 70px;">用户</th>
+                            <th style="width: 130px;">回填时间</th>
+                            <th>原因</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td colspan="7" style="text-align: center; color: #999;">点「扫描日志」开始</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
         <div>
             <label><input type="checkbox" id="headless-mode"> 无头模式 (后台运行)</label>
         </div>
@@ -472,6 +517,66 @@
             } catch (e) {
                 container.textContent = "Error: " + e;
             }
+        }
+
+        function suspectQuery() {
+            const from = document.getElementById('suspect-from').value || '';
+            const to = document.getElementById('suspect-to').value || '';
+            const severity = document.getElementById('suspect-severity').value || '';
+            const q = new URLSearchParams();
+            if (from) q.set('date_from', from);
+            if (to) q.set('date_to', to);
+            if (severity) q.set('severity', severity);
+            const s = q.toString();
+            return s ? `?${s}` : '';
+        }
+
+        async function scanSuspectOrders() {
+            const btn = document.getElementById('btn-scan-suspects');
+            const summary = document.getElementById('suspect-summary');
+            const tbody = document.querySelector('#suspect-orders-table tbody');
+            btn.disabled = true;
+            summary.textContent = '正在扫描 logs/ …';
+            tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#999;">扫描中</td></tr>';
+            try {
+                const res = await fetch(`${API_URL}/api/suspect-orders${suspectQuery()}`);
+                const data = await res.json();
+                if (data.error) {
+                    summary.textContent = data.error;
+                    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#f5222d;">${data.error}</td></tr>`;
+                    return;
+                }
+                const rows = data.suspects || [];
+                summary.textContent =
+                    `扫了 ${data.scanned_files || 0} 个日志、${data.order_seen || 0} 个订单号；嫌疑 ${rows.length} 笔（高 ${data.high || 0} / 中 ${data.medium || 0}）。高优先对雅虎。`;
+                if (!rows.length) {
+                    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#999;">没有命中</td></tr>';
+                    return;
+                }
+                tbody.innerHTML = rows.map(r => {
+                    const color = r.severity === 'high' ? '#f5222d' : '#d48806';
+                    const label = r.severity === 'high' ? '高' : '中';
+                    const when = r.paid_hint_at || r.backfill_at || '';
+                    return `<tr>
+                        <td style="color:${color};font-weight:bold;">${label}</td>
+                        <td>${r.oid || ''}</td>
+                        <td>${r.pid || ''}</td>
+                        <td>${r.account || ''}</td>
+                        <td>${r.user || ''}</td>
+                        <td>${when}</td>
+                        <td title="${(r.evidence || []).join('\n')}">${r.reason || ''}</td>
+                    </tr>`;
+                }).join('');
+            } catch (e) {
+                summary.textContent = '扫描失败: ' + e;
+                tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#f5222d;">${e}</td></tr>`;
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        function exportSuspectOrders() {
+            window.location.href = `${API_URL}/api/suspect-orders.csv${suspectQuery()}`;
         }
 
         // Init History
