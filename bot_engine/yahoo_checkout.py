@@ -5,8 +5,33 @@ import re
 from playwright.async_api import Page
 
 from .constants import WAIT_CLICK_MS, WAIT_HANG_MS
+from .flow import deny
 from .qbt import qbt_order_id_from_url
 from .waits import yahoo_done_url_from
+
+PAY_RADIO_SEL = (
+    "section:has(h2:has-text('お支払い方法')) input[type='radio'], "
+    "#py input[type='radio'], "
+    "#pywypp input[type='radio'], "
+    "#pywycre input[type='radio'], "
+    "main input[type='radio'][name='card'], "
+    "main input[type='radio'][name='paypay_balance'], "
+    "main input[type='radio'][name='paypay_credit'], "
+    "main input[type='radio'][name='bank_transfer'], "
+    "main input[type='radio'][name='convenience_store_seven'], "
+    "main input[type='radio'][name='convenience_store_other'], "
+    "main input[type='radio'][value='card'], "
+    "main input[type='radio'][value='bank_transfer'], "
+    "label:has-text('クレジットカード') input[type='radio'], "
+    "label:has-text('コンビニ') input[type='radio'], "
+    "label:has-text('銀行振込') input[type='radio'], "
+    "label:has-text('PayPay残高') input[type='radio']"
+)
+MANUAL_PAY_LABELS = ("コンビニ", "銀行振込")
+STORE_PAY_CHANGE_SEL = (
+    "a:has-text('変更する'), button:has-text('変更する'), "
+    "a:has-text('変更'), a.change, a[data-cl-params*='paylk']"
+)
 
 
 class YahooCheckoutMixin:
@@ -1350,10 +1375,223 @@ class YahooCheckoutMixin:
             await self.log(f"Okihai setting error (Non-critical): {e}", "DEBUG")
         return None
 
+    def _pay_kind(self, label, name="", value=""):
+        blob = f"{label or ''} {name or ''} {value or ''}"
+        if "PayPay銀行" in blob:
+            return "other"
+        if any(tok in blob for tok in MANUAL_PAY_LABELS) or "convenience_store" in blob:
+            return "manual"
+        if name == "bank_transfer" or value == "bank_transfer":
+            return "manual"
+        if "クレジットカード" in blob or name == "card" or value == "card":
+            return "good"
+        if "PayPay残高" in blob or name == "paypay_balance" or value == "paypay_balance":
+            return "good"
+        if "PayPayクレジット" in blob or name == "paypay_credit" or value == "paypay_credit":
+            return "good"
+        return "other"
+
+    async def _expand_other_payment_methods(self, page):
+        already = page.locator(
+            "input[value='card']:visible, "
+            "input[name='bank_transfer']:visible, "
+            "span:has-text('クレジットカード払い'):visible"
+        )
+        try:
+            if await already.count():
+                return
+        except Exception:
+            pass
+        loc = page.locator(
+            "[role='button']:has-text('その他の支払い方法'), "
+            "text=その他の支払い方法を選択する"
+        )
+        try:
+            if await loc.count() == 0:
+                return
+            btn = loc.first
+            if not await btn.is_visible():
+                return
+            await btn.click()
+            await asyncio.sleep(0.5)
+        except Exception:
+            pass
+
+    async def _store_current_payment_text(self, page):
+        header = page.locator("h2:has-text('お支払い方法'), h3:has-text('お支払い方法')")
+        try:
+            if await header.count() == 0:
+                return ""
+            return await header.first.evaluate(
+                """el => {
+                    const heading = (el.innerText || '').trim();
+                    let node = el.nextElementSibling;
+                    const parts = [heading];
+                    while (node && !/^H[1-6]$/i.test(node.tagName || '')) {
+                        parts.push(node.innerText || '');
+                        node = node.nextElementSibling;
+                    }
+                    const parent = el.closest('section, #py, div') || el.parentElement;
+                    if (parent) parts.push(parent.innerText || '');
+                    return parts.join('\\n');
+                }"""
+            )
+        except Exception:
+            return ""
+
+    async def _payment_option_rows(self, page):
+        rows = []
+        loc = page.locator(PAY_RADIO_SEL)
+        try:
+            n = await loc.count()
+        except Exception:
+            return rows
+        seen = set()
+        for i in range(min(n, 24)):
+            el = loc.nth(i)
+            try:
+                name = (await el.get_attribute("name")) or ""
+                value = (await el.get_attribute("value")) or ""
+                key = (name, value, i)
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    visible = await el.is_visible()
+                except Exception:
+                    visible = False
+                disabled = True
+                try:
+                    disabled = await el.is_disabled()
+                except Exception:
+                    disabled = (await el.get_attribute("disabled")) is not None
+                checked = False
+                try:
+                    checked = await el.is_checked()
+                except Exception:
+                    pass
+                label = ""
+                try:
+                    label = await el.evaluate(
+                        """el => {
+                            const lab = el.closest('label');
+                            if (lab) return (lab.innerText || '').trim();
+                            const wrap = el.closest('li') || el.parentElement;
+                            return wrap ? (wrap.innerText || '').trim() : '';
+                        }"""
+                    )
+                except Exception:
+                    label = ""
+                kind = self._pay_kind(label, name, value)
+                rows.append(
+                    {
+                        "name": name,
+                        "value": value,
+                        "label": " ".join((label or "").split())[:80],
+                        "kind": kind,
+                        "enabled": not disabled,
+                        "visible": bool(visible),
+                        "checked": bool(checked),
+                    }
+                )
+            except Exception:
+                continue
+        return rows
+
+    async def _manual_pay_only_selected(self, page):
+        """仅便利店/银行转账可选，且其中一项已选中。"""
+        await self._expand_other_payment_methods(page)
+        rows = await self._payment_option_rows(page)
+        enabled = [r for r in rows if r.get("enabled")]
+        enabled_good = [r for r in enabled if r.get("kind") == "good"]
+        enabled_manual = [r for r in enabled if r.get("kind") == "manual"]
+        selected_manual = [
+            r for r in rows if r.get("checked") and r.get("kind") == "manual"
+        ]
+        current = await self._store_current_payment_text(page)
+        current_kind = self._pay_kind(current or "")
+        if enabled_good:
+            return False, ""
+        if enabled_manual:
+            if selected_manual or current_kind == "manual":
+                labels = [r.get("label") or r.get("value") for r in enabled_manual]
+                return True, "、".join(x for x in labels if x)[:120]
+            return False, ""
+        if not rows and current_kind == "manual":
+            return True, (current or "")[:80]
+        return False, ""
+
+    async def _try_open_store_payment_change(self, page):
+        header = page.locator("h2:has-text('お支払い方法')")
+        try:
+            if await header.count() == 0:
+                return
+            wrap = header.first.locator("xpath=..")
+            change = wrap.locator(STORE_PAY_CHANGE_SEL)
+            if await change.count() == 0:
+                change = page.locator(
+                    "#py a:has-text('変更'), "
+                    "a[data-cl-params*='_cl_link:paylk']"
+                )
+            if await change.count() and await change.first.is_visible():
+                await change.first.click()
+                await asyncio.sleep(0.8)
+        except Exception:
+            pass
+
+    async def gate_manual_payment_only(self, ctx):
+        """个人/店铺结算：只有コンビニ或銀行振込可选且已选中 → 飞书@所有人并跳过。"""
+        page = ctx.yahoo_page
+        if page is None:
+            return None
+        url = page.url or ""
+        if not any(
+            p in url
+            for p in (
+                "/buyer/payment",
+                "/buyer/preview",
+                "/order/review",
+                "/order/change",
+                "/order/select-option",
+            )
+        ):
+            return None
+        is_store_page = "/order/review" in url or "/order/change" in url
+        if is_store_page:
+            current = await self._store_current_payment_text(page)
+            if self._pay_kind(current or "") == "manual":
+                await self._try_open_store_payment_change(page)
+        hit, detail = await self._manual_pay_only_selected(page)
+        if not hit:
+            return None
+        oid = ctx.order_info.get("order_id") or ctx.order.get("order_id") or ""
+        pid = ctx.order_info.get("product_id") or ctx.order.get("product_id") or ""
+        acc = ctx.order.get("account_key") or ctx.order_info.get("account_key") or ""
+        kind = "店铺" if ctx.is_store or "buy.auctions.yahoo.co.jp" in url else "个人"
+        await self.log(
+            f"{kind}结算页仅便利店/银行转账可选且已选中，跳过本单。{detail}",
+            "WARNING",
+        )
+        self.add_risk_history_entry(oid, "人工处理: 仅便利店/银行转账可支付")
+        try:
+            await self.trigger_sound("attention")
+        except Exception:
+            pass
+        self.notify_feishu(
+            f"订单 {oid} / 商品 {pid} / 账号 {acc} {kind}结算页"
+            "只有「コンビニ / 銀行振込」可选，并且已经选中。\n"
+            f"当前选项: {detail or 'コンビニ/銀行振込'}\n"
+            f"URL={url}\n"
+            "已跳过本单，请人工改支付方式或完成付款。",
+            at_all=True,
+        )
+        return deny("SKIPPED_MANUAL_PAYMENT")
+
     async def step_credit_card(self, ctx):
         yahoo_page = ctx.yahoo_page
         order_info = ctx.order_info
         try:
+            await self._expand_other_payment_methods(yahoo_page)
             body = ctx.body_text or ""
             if not body:
                 try:
@@ -1396,28 +1634,33 @@ class YahooCheckoutMixin:
                     )
                     change = pay_header.first.locator(
                         "xpath=following-sibling::*[1]"
-                    ).locator("a:has-text('変更する'), button:has-text('変更する')")
+                    ).locator(STORE_PAY_CHANGE_SEL)
                     if await change.count() == 0:
                         change = yahoo_page.locator(
                             "h2:has-text('お支払い方法'), h3:has-text('お支払い方法')"
-                        ).locator("xpath=..").locator(
-                            "a:has-text('変更する'), button:has-text('変更する')"
-                        )
+                        ).locator("xpath=..").locator(STORE_PAY_CHANGE_SEL)
                     if await change.count():
                         await change.first.click()
+                        await asyncio.sleep(0.8)
                         label = yahoo_page.locator("label:has-text('クレジットカード')")
                         if await label.count():
                             await label.first.click()
                             await self.log("支付方式已更新为信用卡。")
                         else:
-                            await self.log(
-                                "严重风险: 该店铺不支持信用卡支付 (或未绑定有效卡)。停止下单。",
-                                "ERROR",
-                            )
-                            self.add_risk_history_entry(
-                                order_info.get("order_id"), "人工处理: 店铺不支持信用卡"
-                            )
-                            return {"status": "RISK_STOP_NO_CC"}
+                            hit, _detail = await self._manual_pay_only_selected(yahoo_page)
+                            if hit:
+                                await self.log(
+                                    "店铺支付方式仅便利店/银行转账，交给后续检查跳过。"
+                                )
+                            else:
+                                await self.log(
+                                    "严重风险: 该店铺不支持信用卡支付 (或未绑定有效卡)。停止下单。",
+                                    "ERROR",
+                                )
+                                self.add_risk_history_entry(
+                                    order_info.get("order_id"), "人工处理: 店铺不支持信用卡"
+                                )
+                                return {"status": "RISK_STOP_NO_CC"}
         except Exception as e:
             await self.log(f"Payment Method Check Error: {e}", "DEBUG")
         return None

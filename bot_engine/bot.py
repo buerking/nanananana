@@ -223,6 +223,8 @@ class YahooAutoBot(
             return "本单自动购买是否成功: 跳过（店铺确认事项有尺码/颜色等必填，已报警并继续下一单）"
         if status == "SKIPPED_NEED_CVV":
             return "本单自动购买是否成功: 跳过（需人工填写信用卡安全码）"
+        if status == "SKIPPED_MANUAL_PAYMENT":
+            return "本单自动购买是否成功: 跳过（仅便利店/银行转账可支付，已艾特所有人）"
         if status == "SKIPPED_NEED_3DS":
             return "本单自动购买是否成功: 跳过（需人工完成信用卡3DS验证；现网改为一直等待不再跳过）"
         if status == "SKIPPED_NO_PURCHASE_DATA":
@@ -408,6 +410,7 @@ class YahooAutoBot(
                         )
                         if status in (
                             "SKIPPED_NEED_CVV",
+                            "SKIPPED_MANUAL_PAYMENT",
                             "SKIPPED_NO_PURCHASE_DATA",
                             "SKIPPED_TRADE_CANCELLED",
                         ):

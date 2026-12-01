@@ -288,6 +288,7 @@ class YahooPurchaseMixin:
                 wrap(self.step_shipping),
                 wrap(self.step_okihai),
                 wrap(self.step_credit_card),
+                wrap(self.gate_manual_payment_only),
                 wrap(self.gate_need_cvv),
                 wrap(self.step_mark_cod),
                 wrap(self.step_extract_messages),
