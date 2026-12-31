@@ -234,7 +234,7 @@ class YahooAutoBot(
         if status == "SKIPPED_TRADE_CANCELLED":
             return "本单自动购买是否成功: 跳过（卖家已取消中标/落札者削除，无法交易）"
         if status == "SKIPPED_NEED_VALUE_ADDED":
-            return "本单自动购买是否成功: 雅虎已买，QBT 需人工完成增值服务（上传订单截图）"
+            return "本单自动购买是否成功: 雅虎已买，QBT 截图自动上传失败，需人工处理"
         if status == "SKIPPED_COMBINED_SHIPPING":
             return "本单自动购买是否成功: 跳过（雅虎出现多件同捆选择，已转人工）"
         if status == "SKIPPED_QBT_RETRY":

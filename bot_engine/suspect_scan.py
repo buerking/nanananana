@@ -41,11 +41,19 @@ KANTAN_MARKERS = (
     "Yahoo!かんたん決済で支払う」，进入支付",
     "改为打开支付页",
 )
+# 真正提交支付。かんたん決済只打开支付页，不算已购买。
 REAL_BUY_MARKERS = (
     "正在点击 (REAL BUY)",
     "发现支付按钮",
+    "发现店铺二次确认弹窗",
+    "发现个人确认页「上記に同意",
+    "已点击二次确认「購入を確定する」",
 )
 PAID_HINT = "雅虎已付款（お支払い完成 / 発送連絡待ち）"
+INFO_TAB_MARKERS = (
+    "情報 Tab 已在",
+    "按已处理交易读取运费",
+)
 QBT_SHORTCUT = "QBT 已有运费"
 QBT_SHORTCUT_FILL = "按已付款回填"
 WAIT_MARKERS = (
@@ -129,6 +137,9 @@ def _flush_session(orders: dict, session: dict):
     if session.get("paid_hint"):
         rec["paid_hint"] = True
         rec["paid_hint_at"] = stamp
+    if session.get("info_tab"):
+        rec["info_tab"] = True
+        rec["info_tab_at"] = stamp
     if session.get("backfill"):
         rec["backfill"] = True
         rec["backfill_at"] = stamp
@@ -138,17 +149,27 @@ def _flush_session(orders: dict, session: dict):
         rec["store_open"] = True
     if session.get("store_proc"):
         rec["store_proc"] = True
+    # かんたん不算已购买。抓到运费/情報 Tab 就回填确定，才是漏付嫌疑。
     leak_session = (
-        session.get("paid_hint")
-        and session.get("backfill")
+        session.get("backfill")
         and not session.get("real_buy")
-        and not session.get("kantan")
+        and (
+            session.get("paid_hint")
+            or session.get("info_tab")
+            or session.get("qbt_shortcut")
+        )
     )
     if leak_session:
         rec["unpaid_backfill_sessions"].append(stamp)
         if session.get("from_wait_queue") or session.get("wait"):
             rec["wait_then_unpaid_backfill"] = True
-        if session.get("store_open") and not session.get("store_proc"):
+        if session.get("info_tab"):
+            rec["info_tab_unpaid_backfill"] = True
+        if (
+            session.get("store_open")
+            and not session.get("store_proc")
+            and not session.get("info_tab")
+        ):
             rec["store_unpaid_backfill"] = True
 
 
@@ -172,12 +193,15 @@ def scan_logs(
             "real_buy": False,
             "paid_hint": False,
             "paid_hint_at": "",
+            "info_tab": False,
+            "info_tab_at": "",
             "backfill": False,
             "backfill_at": "",
             "from_wait_queue": False,
             "store_open": False,
             "store_proc": False,
             "wait_then_unpaid_backfill": False,
+            "info_tab_unpaid_backfill": False,
             "store_unpaid_backfill": False,
             "unpaid_backfill_sessions": [],
             "summary": [],
@@ -200,6 +224,7 @@ def scan_logs(
             "kantan": False,
             "real_buy": False,
             "paid_hint": False,
+            "info_tab": False,
             "backfill": False,
             "from_wait_queue": "待运费队列" in msg and "本轮检查" in msg,
             "store_open": False,
@@ -272,7 +297,11 @@ def scan_logs(
                         session["real_buy"] = True
                     if PAID_HINT in rec_msg:
                         session["paid_hint"] = True
-                        orders[session["oid"]]["evidence"].append(f"{stamp} {rec_msg[:120]}")
+                        orders[session["oid"]]["evidence"].append(f"{stamp} {rec_msg[:160]}")
+                    if any(x in rec_msg for x in INFO_TAB_MARKERS):
+                        session["info_tab"] = True
+                        session["paid_hint"] = True
+                        orders[session["oid"]]["evidence"].append(f"{stamp} {rec_msg[:160]}")
                     if any(x in rec_msg for x in STORE_OPEN):
                         session["store_open"] = True
                     if STORE_PROC in rec_msg:
@@ -290,13 +319,19 @@ def scan_logs(
         rec["purchased"] = purchased
         reasons = []
         level = ""
-        if rec["qbt_shortcut"]:
+        if rec["qbt_shortcut"] and not rec["real_buy"]:
             level = "high"
             reasons.append("待运费复查：没有購入手続き但 QBT 已有运费，按已付款回填")
-        if rec["wait_then_unpaid_backfill"] and not rec["real_buy"] and not rec["kantan"]:
+        if rec["info_tab_unpaid_backfill"] and not rec["real_buy"]:
             level = "high"
-            reasons.append("待运费单被判已付款并回填，日志无かんたん決済/確認する")
-        if rec["store_unpaid_backfill"] and not rec["real_buy"] and not rec["kantan"]:
+            reasons.append("情報 Tab / 读到运费后当已付款回填 QBT，日志无確認する")
+        if rec["wait_then_unpaid_backfill"] and not rec["real_buy"]:
+            level = "high"
+            if rec.get("kantan"):
+                reasons.append("待运费单点了かんたん決済但没有確認する，仍回填完成")
+            else:
+                reasons.append("待运费单被判已付款并回填，日志无確認する")
+        if rec["store_unpaid_backfill"] and not rec["real_buy"] and not rec.get("info_tab"):
             if not level:
                 level = "medium"
             reasons.append("店铺取引ナビ未点購入手続き即回填已付款（可能真已付，也可能漏付）")
@@ -304,13 +339,17 @@ def scan_logs(
             rec["wait"]
             and purchased
             and not rec["real_buy"]
-            and not rec["kantan"]
             and rec["paid_hint"]
         ):
             if not level:
                 level = "medium"
-            if "待运费单被判已付款" not in "".join(reasons):
+            if "待运费单" not in "".join(reasons):
                 reasons.append("先 WAIT_SHIPPING 后 PURCHASED，全程无支付点击")
+        if rec.get("kantan") and not rec["real_buy"] and rec["backfill"] and purchased:
+            if not level:
+                level = "high"
+            if "かんたん" not in "".join(reasons):
+                reasons.append("点了かんたん決済但没有確認する，QBT 已点确定")
         if not reasons:
             continue
         evidence = rec["evidence"][-4:]
@@ -328,6 +367,7 @@ def scan_logs(
                 "purchased": purchased,
                 "had_real_buy": bool(rec["real_buy"]),
                 "had_kantan": bool(rec["kantan"]),
+                "had_info_tab": bool(rec.get("info_tab")),
                 "qbt_shortcut": bool(rec["qbt_shortcut"]),
                 "evidence": evidence,
             }
@@ -369,6 +409,7 @@ def suspects_to_csv(result: dict) -> str:
         "purchased",
         "had_real_buy",
         "had_kantan",
+        "had_info_tab",
         "qbt_shortcut",
         "evidence",
     ]

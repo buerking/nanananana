@@ -231,6 +231,24 @@ class RiskCheckRequest(BaseModel):
     order_id: str
 
 
+@app.post("/screenshot_orders/release")
+async def release_screenshot_order(item: CheckStatusInput):
+    """截图提示只是内存名单。允许重跑时同时删掉风险拦截，否则扫描仍会跳过。"""
+    oid = str(item.order_id or "").strip()
+    if not oid:
+        return {"success": False, "error": "缺少订单号"}
+    bot.screenshot_pending_orders.discard(oid)
+    bot.attempted_orders.discard(oid)
+    bot.delete_risk_history_entry(oid)
+    return {"success": True, "order_id": oid}
+
+
+@app.post("/screenshot_orders/clear")
+async def clear_screenshot_orders():
+    bot.screenshot_pending_orders.clear()
+    return {"success": True}
+
+
 @app.post("/risk/delete")
 async def delete_risk_order(request: RiskCheckRequest):
     success = bot.delete_risk_history_entry(request.order_id)

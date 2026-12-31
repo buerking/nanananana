@@ -249,9 +249,10 @@
 
         <div id="screenshot-alert-panel"
             style="display: none; background: #fff1f0; border: 1px solid #ffccc7; padding: 15px; margin-bottom: 20px; border-radius: 4px;">
-            <h3 style="color: #cf1322; margin-top: 0;">⚠️ 需手动上传截图订单</h3>
-            <p>检测到以下订单需要您手动处理（上传截图）：</p>
+            <h3 style="color: #cf1322; margin-top: 0;">⚠️ 截图待处理订单</h3>
+            <p>这些提示不会单独拦住重跑。若风险拦截里也有该单，需要先点「允许重跑」。风险表默认只显示今天，旧单请改日期或清空日期。</p>
             <ul id="screenshot-list" style="color: #cf1322; font-weight: bold;"></ul>
+            <button onclick="clearScreenshotOrders()" class="btn-default" style="margin-top: 8px; padding: 4px 10px; font-size: 12px;">清除提示</button>
         </div>
 
         <div class="panel">
@@ -264,6 +265,8 @@
                 </div>
                 <input type="date" id="risk-date-filter" onchange="fetchRiskHistory()"
                     style="padding: 4px; border: 1px solid #d9d9d9; border-radius: 4px;">
+                <button onclick="showAllRiskHistory()" class="btn-default"
+                    style="padding: 4px 10px; font-size: 12px;">全部日期</button>
             </div>
             <div style="max-height: 200px; overflow-y: auto;">
                 <table id="risk-history-table">
@@ -918,7 +921,8 @@
                     ul.innerHTML = '';
                     list.forEach(oid => {
                         const li = document.createElement('li');
-                        li.textContent = `订单号: ${oid}`;
+                        li.style.marginBottom = '6px';
+                        li.innerHTML = `订单号: ${oid} <button onclick="releaseScreenshotOrder('${oid}')" class="btn-default" style="padding: 2px 8px; font-size: 12px; margin-left: 8px;">允许重跑</button>`;
                         ul.appendChild(li);
                     });
                 } else {
@@ -927,19 +931,44 @@
             } catch (e) { }
         }
 
+        async function releaseScreenshotOrder(orderId) {
+            if (!confirm(`允许重跑订单 ${orderId}？\n会去掉截图提示，并删除该单的风险拦截记录。`)) return;
+            try {
+                const res = await fetch(`${API_URL}/screenshot_orders/release`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ order_id: orderId })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    checkScreenshotOrders();
+                    fetchRiskHistory();
+                } else {
+                    alert("操作失败: " + (data.error || ''));
+                }
+            } catch (e) {
+                alert("请求错误: " + e);
+            }
+        }
+
+        async function clearScreenshotOrders() {
+            try {
+                await fetch(`${API_URL}/screenshot_orders/clear`, { method: 'POST' });
+                checkScreenshotOrders();
+            } catch (e) { }
+        }
+
+        function showAllRiskHistory() {
+            const dateInput = document.getElementById('risk-date-filter');
+            dateInput.value = '';
+            fetchRiskHistory();
+        }
+
         // --- Risk Management JS ---
         async function fetchRiskHistory() {
             try {
                 // Manage Date Filter
                 const dateInput = document.getElementById('risk-date-filter');
-                if (!dateInput.value) {
-                    // Default to Today (Local Time)
-                    const today = new Date();
-                    const yyyy = today.getFullYear();
-                    const mm = String(today.getMonth() + 1).padStart(2, '0');
-                    const dd = String(today.getDate()).padStart(2, '0');
-                    dateInput.value = `${yyyy}-${mm}-${dd}`;
-                }
                 const filterDate = dateInput.value;
 
                 const res = await fetch(`${API_URL}/risk/history`);

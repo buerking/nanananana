@@ -77,6 +77,9 @@ class OrderMixin:
             result = await self.execute_yahoo_purchase(
                 ctx.yahoo_page, ctx.order_info, test_mode, detail_page=ctx.detail_page
             )
+            resumed = await self._resume_qbt_screenshot_if_yahoo_paid(ctx, result)
+            if resumed:
+                result = resumed
             try:
                 if result and (result.get("status") in SUCCESS_STATUSES):
                     await self._log_suffix_check(ctx)
@@ -147,7 +150,45 @@ class OrderMixin:
             payload["receipt_shot_path"] = path
             ctx.receipt_shot_path = path
         else:
-            await self.log("增值服务未能截到打码图，飞书先发文字。", "WARNING")
+            await self.log("增值服务未能截到打码图，无法自动上传。", "WARNING")
+        return payload
+
+    async def _resume_qbt_screenshot_if_yahoo_paid(self, ctx, result):
+        """上次雅虎已买、QBT 卡在上传截图。重跑时不再支付，只收尾后台。"""
+        status = str((result or {}).get("status") or "")
+        if status not in ("SKIPPED_NEED_CHECKOUT", "PURCHASE_UNCONFIRMED"):
+            return None
+        qbt = getattr(ctx, "detail_page", None)
+        try:
+            needs = await self._qbt_needs_value_added(qbt)
+        except Exception:
+            needs = False
+        if not needs:
+            return None
+        page = getattr(ctx, "yahoo_page", None)
+        paid = False
+        try:
+            if page is not None and hasattr(self, "_page_shows_already_purchased"):
+                paid = await self._page_shows_already_purchased(page)
+        except Exception:
+            paid = False
+        if not paid:
+            return None
+        await self.log(
+            f"订单 {ctx.order_id} 雅虎已付款，QBT 仍待上传截图。重跑只收尾后台，不重新支付。"
+        )
+        if hasattr(self, "_open_order_detail_and_capture_fee"):
+            try:
+                await self._open_order_detail_and_capture_fee(ctx)
+            except Exception as e:
+                await self.log(f"重跑读取运费失败: {e}", "WARNING")
+        payload = dict(result or {})
+        payload["status"] = "PURCHASED"
+        payload["resume_value_added"] = True
+        payload["pay_clicked"] = True
+        payload["shipping"] = int(getattr(ctx, "shipping_cost", 0) or payload.get("shipping") or 0)
+        payload["total"] = int(getattr(ctx, "yahoo_total", 0) or payload.get("total") or 0)
+        payload["is_cod"] = bool(getattr(ctx, "early_cod", False) or payload.get("is_cod"))
         return payload
 
     async def process_wait_freight_queue(self, backend_page, test_mode=False, run_stats=None):
@@ -266,6 +307,9 @@ class OrderMixin:
             result = await self.execute_yahoo_purchase(
                 ctx.yahoo_page, ctx.order_info, test_mode, detail_page=ctx.detail_page
             )
+            resumed = await self._resume_qbt_screenshot_if_yahoo_paid(ctx, result)
+            if resumed:
+                result = resumed
             result = self._attach_order_ids(result, ctx.order)
             status = (result or {}).get("status") or ""
             if status in ("WAIT_SHIPPING", "WAIT_SHIPPING_CONTACT"):
@@ -293,7 +337,7 @@ class OrderMixin:
                 if filled == "need_value_added":
                     await self.log(
                         f"待运费队列: {oid} 已回填运费 {result.get('shipping')}，"
-                        "有「上传订单截图」，未点确定，转人工增值服务。"
+                        "有「上传订单截图」，自动上传失败，未点确定，转人工。"
                     )
                 else:
                     await self.log(

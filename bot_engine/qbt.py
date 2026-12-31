@@ -1,4 +1,5 @@
 import datetime
+import os
 import re
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -9,6 +10,7 @@ from .constants import (
     QBT_BROWSER_ACCOUNT,
     RISK_STATUS_SEARCH_URL,
     WAIT_CLICK_MS,
+    WAIT_HANG_MS,
 )
 from .feishu import last_detail
 
@@ -679,7 +681,7 @@ class QbtMixin:
         return process_queue
 
     async def _qbt_needs_value_added(self, page):
-        """QBT 购买页出现「上传订单截图」= 要人工做增值服务，不能自动点确定。"""
+        """QBT 购买页出现「上传订单截图」= 这单要做增值服务截图。"""
         if page is None:
             return False
         try:
@@ -693,6 +695,66 @@ class QbtMixin:
         except Exception:
             return False
 
+    async def _qbt_receipt_urls(self, page):
+        urls = []
+        loc = page.locator("#cupload-create-img1 input[name='img1[]'], input[name='img1[]']")
+        try:
+            n = await loc.count()
+        except Exception:
+            return urls
+        for i in range(n):
+            try:
+                val = ((await loc.nth(i).get_attribute("value")) or "").strip()
+            except Exception:
+                val = ""
+            if val:
+                urls.append(val)
+        return urls
+
+    async def _upload_qbt_receipt_shot(self, page, shot_path):
+        """把打码截图交给 QBT cupload：先传图床，再 add-img 绑到本单。"""
+        path = os.path.abspath(shot_path or "")
+        if not path or not os.path.isfile(path):
+            await self.log(f"增值服务截图文件不存在: {shot_path}", "WARNING")
+            return False
+        existing = await self._qbt_receipt_urls(page)
+        if existing:
+            await self.log(f"QBT 已有订单截图 {len(existing)} 张，不再重复上传。")
+            return True
+        inp = page.locator("#cupload-create-img1 input.cupload-upload-input, input.cupload-upload-input")
+        try:
+            if not await inp.count():
+                await self.log("QBT 购买页找不到截图上传框。", "WARNING")
+                return False
+        except Exception as e:
+            await self.log(f"查找截图上传框失败: {e}", "WARNING")
+            return False
+        await self.log(f"正在向 QBT 上传订单截图: {path}")
+        try:
+            async with page.expect_response(
+                lambda r: "add-img" in ((r.url or "").lower()),
+                timeout=min(WAIT_HANG_MS, 45000),
+            ) as pending:
+                await inp.first.set_input_files(path)
+            resp = await pending.value
+            try:
+                data = await resp.json()
+            except Exception:
+                data = {}
+            if not (data.get("Success") or data.get("success")):
+                msg = data.get("Message") or data.get("message") or str(data)[:160]
+                await self.log(f"QBT 保存订单截图失败: {msg}", "WARNING")
+                return False
+        except Exception as e:
+            await self.log(f"QBT 上传订单截图失败: {e}", "WARNING")
+            return False
+        urls = await self._qbt_receipt_urls(page)
+        if not urls:
+            await self.log("上传后购买页仍没有订单截图。", "WARNING")
+            return False
+        await self.log(f"QBT 订单截图已上传: {urls[-1]}")
+        return True
+
     async def _skip_qbt_value_added(self, page, yahoo_result):
         info = yahoo_result or {}
         oid = str(info.get("order_id") or "Unknown")
@@ -701,7 +763,7 @@ class QbtMixin:
         if hasattr(self, "screenshot_pending_orders"):
             self.screenshot_pending_orders.add(oid)
         await self.log(
-            f"订单 {oid} 购买页有「上传订单截图」，需人工完成增值服务。已回填运费，不点确定。",
+            f"订单 {oid} 增值服务截图未能自动上传。已回填运费，不点确定，转人工。",
             "WARNING",
         )
         await self.trigger_sound("attention")
@@ -717,8 +779,8 @@ class QbtMixin:
             self.notify_feishu(
                 f"订单 {oid} / 商品 {pid} 需要人工完成增值服务\n"
                 f"账号 {acc}\n"
-                "QBT 购买页出现「上传订单截图」。雅虎侧已处理，运费已回填，未点「确定」。\n"
-                "请核对下面打码截图（仅商品信息+支付情报），确认无误后人工完成后台。",
+                "QBT 购买页需要「上传订单截图」，自动上传失败。雅虎侧已处理，运费已回填，未点「确定」。\n"
+                "请核对下面打码截图（仅商品信息+支付情报），确认无误后人工上传并完成后台。",
                 at_all=True,
                 image_path=shot,
             )
@@ -761,7 +823,12 @@ class QbtMixin:
             if status not in ("PURCHASED", "TEST_SUCCESS"):
                 return
 
-            if status == "PURCHASED" and not test_mode and not yahoo_result.get("pay_clicked"):
+            if (
+                status == "PURCHASED"
+                and not test_mode
+                and not yahoo_result.get("pay_clicked")
+                and not yahoo_result.get("resume_value_added")
+            ):
                 oid = yahoo_result.get("order_id") or ""
                 pid = yahoo_result.get("product_id") or ""
                 acc = yahoo_result.get("account_key") or ""
@@ -834,8 +901,19 @@ class QbtMixin:
                     await self.log("回填警告：未找到 '操作日志' 输入框 (textarea.log_content)。", "WARNING")
 
             if await self._qbt_needs_value_added(backend_page):
-                await self._skip_qbt_value_added(backend_page, yahoo_result)
-                return "need_value_added"
+                if test_mode:
+                    await self.log("测试模式：本单需要上传订单截图，不自动上传、不点确定。")
+                    await self._skip_qbt_value_added(backend_page, yahoo_result)
+                    return "need_value_added"
+                shot = str((yahoo_result or {}).get("receipt_shot_path") or "")
+                uploaded = await self._upload_qbt_receipt_shot(backend_page, shot)
+                if not uploaded:
+                    await self._skip_qbt_value_added(backend_page, yahoo_result)
+                    return "need_value_added"
+                await self.log("增值服务截图已上传，继续点确定。")
+                oid_done = str((yahoo_result or {}).get("order_id") or "")
+                if oid_done and hasattr(self, "screenshot_pending_orders"):
+                    self.screenshot_pending_orders.discard(oid_done)
 
             confirm_btn = backend_page.locator("button.sure-but-btn, button[onclick='sureClick()']")
             if test_mode:
